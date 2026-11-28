@@ -2,21 +2,44 @@
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-cache, no-store, must-revalidate');
 
-// 确定 QPKG 根目录
+// 确定 QPKG 根目录（兼容 lucky 与 lucky-wanji，以及安装态与源码态目录层级）
+$web_dir = dirname(__FILE__);
+$parent_dir = dirname($web_dir);
+$candidate_root = (basename($parent_dir) === 'shared') ? dirname($parent_dir) : $parent_dir;
+
 $qpkg_root = "";
 if (file_exists('/sbin/getcfg')) {
-    $qpkg_root = trim(shell_exec('/sbin/getcfg lucky Install_Path -f /etc/config/qpkg.conf 2>/dev/null'));
+    foreach (['lucky-wanji', 'lucky'] as $pkg_name) {
+        $cfg_path = trim((string)shell_exec("/sbin/getcfg {$pkg_name} Install_Path -f /etc/config/qpkg.conf 2>/dev/null"));
+        if (!empty($cfg_path) && $cfg_path === $candidate_root && is_dir($cfg_path)) {
+            $qpkg_root = $cfg_path;
+            break;
+        }
+    }
+    if (empty($qpkg_root)) {
+        foreach (['lucky', 'lucky-wanji'] as $pkg_name) {
+            $cfg_path = trim((string)shell_exec("/sbin/getcfg {$pkg_name} Install_Path -f /etc/config/qpkg.conf 2>/dev/null"));
+            if (!empty($cfg_path) && is_dir($cfg_path)) {
+                $qpkg_root = $cfg_path;
+                break;
+            }
+        }
+    }
 }
 if (empty($qpkg_root) || !is_dir($qpkg_root)) {
-    $qpkg_root = dirname(dirname(dirname(__FILE__)));
+    $qpkg_root = $candidate_root;
 }
 
 $core_bin = "$qpkg_root/lucky";
+if (!file_exists($core_bin) && file_exists("$qpkg_root/lucky_wanji")) {
+    $core_bin = "$qpkg_root/lucky_wanji";
+}
 $service_sh = "$qpkg_root/lucky.sh";
 if (!file_exists($service_sh) && file_exists("$qpkg_root/shared/lucky.sh")) {
     $service_sh = "$qpkg_root/shared/lucky.sh";
 }
 $conf_dir = "$qpkg_root/conf";
+$ctl_dir = "$conf_dir/.ctl";
 $log_file = "$conf_dir/lucky.log";
 $pid_file = "$qpkg_root/lucky.pid";
 
@@ -38,12 +61,81 @@ function is_process_lucky($pid) {
     $comm = trim(@file_get_contents("/proc/$pid/comm") ?: '');
     if ($comm !== 'lucky' && $comm !== 'lucky_wanji') return false;
 
-    // 检查 cmdline，排除短命的 CLI 工具进程（如 -baseConfInfo 或 -info）
-    $cmdline = @file_get_contents("/proc/$pid/cmdline") ?: '';
-    if (preg_match('/-(baseConfInfo|info|rResetUser|rCancelSafeURL|rUnlock|rDisable2FA|h|v)\b/', $cmdline)) {
+    // 检查 cmdline，用空格包裹精确排除独立短命 CLI 选项（避免路径含 -h 或 -v 误判）
+    $cmdline = ' ' . str_replace("\0", ' ', @file_get_contents("/proc/$pid/cmdline") ?: '') . ' ';
+    if (preg_match('/\s-(baseConfInfo|info|rResetUser|rCancelSafeURL|rUnlock|rDisable2FA|h|help|v|version)\s/', $cmdline)) {
         return false;
     }
     return true;
+}
+
+function is_ctl_daemon_running() {
+    $procs = @glob('/proc/[0-9]*');
+    if (!is_array($procs)) return false;
+    foreach ($procs as $proc_dir) {
+        $cmdline = ' ' . str_replace("\0", ' ', @file_get_contents("$proc_dir/cmdline") ?: '') . ' ';
+        if (strpos($cmdline, 'lucky.sh _ctl_daemon ') !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function dispatch_via_ctl_daemon($cmd_key, $ctl_dir, $timeout_sec = 15) {
+    if (!is_dir($ctl_dir) || !is_writable($ctl_dir) || !is_ctl_daemon_running()) {
+        return [
+            'ok' => false,
+            'code' => 1,
+            'output' => '当前 Web 服务为低权限运行且 Root 控制守护进程未启动。请在 QTS App Center 中重启一次 Lucky 插件以激活控制通道。'
+        ];
+    }
+
+    $req_id = str_replace('.', '_', uniqid('web_', true)) . '_' . mt_rand(1000, 9999);
+    $req_tmp = "$ctl_dir/.req_{$req_id}.tmp";
+    $req_file = "$ctl_dir/req_{$req_id}.cmd";
+    $res_out = "$ctl_dir/res_{$req_id}.out";
+    $res_code = "$ctl_dir/res_{$req_id}.code";
+
+    if (@file_put_contents($req_tmp, $cmd_key . "\n", LOCK_EX) === false) {
+        return [
+            'ok' => false,
+            'code' => 1,
+            'output' => '无法写入控制通道请求文件，请检查目录权限。'
+        ];
+    }
+    @chmod($req_tmp, 0666);
+    if (!@rename($req_tmp, $req_file)) {
+        @unlink($req_tmp);
+        return [
+            'ok' => false,
+            'code' => 1,
+            'output' => '无法投递控制通道请求文件。'
+        ];
+    }
+
+    $deadline = microtime(true) + $timeout_sec;
+    while (microtime(true) < $deadline) {
+        clearstatcache(true, $res_code);
+        if (file_exists($res_code)) {
+            $rc = intval(trim((string)@file_get_contents($res_code)));
+            $out = file_exists($res_out) ? trim((string)@file_get_contents($res_out)) : '';
+            @unlink($res_code);
+            @unlink($res_out);
+            return [
+                'ok' => true,
+                'code' => $rc,
+                'output' => $out
+            ];
+        }
+        usleep(200000);
+    }
+
+    @unlink($req_file);
+    return [
+        'ok' => false,
+        'code' => 124,
+        'output' => '等待 Root 控制守护进程响应超时，请稍后重试或检查服务日志。'
+    ];
 }
 
 function atomic_write_file($file_path, $content, $perms = 0666) {
@@ -312,23 +404,8 @@ if ($action === 'get_listening_ports') {
 if ($action === 'run_cmd') {
     $cmd_key = isset($_POST['cmd']) ? trim($_POST['cmd']) : '';
 
-    $sudo_prefix = "";
-    $test_sudo = @shell_exec("sudo -n true 2>&1");
-    if ($test_sudo === null || trim($test_sudo) === '') {
-        $sudo_prefix = "sudo -n ";
-    }
-
-    $allowed_commands = [
-        'reset_user' => "\"$core_bin\" -rResetUser",
-        'cancel_safeurl' => "\"$core_bin\" -rCancelSafeURL",
-        'unlock' => "\"$core_bin\" -rUnlock",
-        'disable_2fa' => "\"$core_bin\" -rDisable2FA",
-        'restart' => "{$sudo_prefix}sh \"$service_sh\" restart",
-        'start' => "{$sudo_prefix}sh \"$service_sh\" start force",
-        'stop' => "{$sudo_prefix}sh \"$service_sh\" stop"
-    ];
-
-    if (!isset($allowed_commands[$cmd_key])) {
+    $allowed_keys = ['reset_user', 'cancel_safeurl', 'unlock', 'disable_2fa', 'restart', 'start', 'stop'];
+    if (!in_array($cmd_key, $allowed_keys, true)) {
         echo json_encode([
             'status' => 'error',
             'message' => '不支持的控制指令'
@@ -336,13 +413,56 @@ if ($action === 'run_cmd') {
         exit;
     }
 
-    if (!file_exists($core_bin)) {
+    // 除 stop 外，其余指令需依赖核心二进制文件存在
+    if ($cmd_key !== 'stop' && !file_exists($core_bin)) {
         echo json_encode([
             'status' => 'error',
             'message' => 'Lucky 核心二进制程序不存在'
         ]);
         exit;
     }
+
+    // 精确检测当前 PHP 进程是否具备 root 权限或可用的免密 sudo
+    $is_root = false;
+    if (function_exists('posix_geteuid')) {
+        $is_root = (posix_geteuid() === 0);
+    } else {
+        $uid_str = trim((string)@shell_exec('id -u 2>/dev/null'));
+        $is_root = ($uid_str === '0');
+    }
+
+    $sudo_prefix = "";
+    $has_priv = $is_root;
+    if (!$is_root) {
+        $sudo_check = run_shell('sudo -n true');
+        if ($sudo_check['code'] === 0) {
+            $sudo_prefix = "sudo -n ";
+            $has_priv = true;
+        }
+    }
+
+    // 若当前为低权限用户（如 QTS Apache httpdusr）且无免密 sudo，走 Root 控制守护通道
+    if (!$has_priv) {
+        $ctl_res = dispatch_via_ctl_daemon($cmd_key, $ctl_dir);
+        echo json_encode([
+            'status' => ($ctl_res['ok'] && $ctl_res['code'] === 0) ? 'success' : 'error',
+            'command' => $cmd_key,
+            'exit_code' => $ctl_res['code'],
+            'output' => $ctl_res['output']
+        ]);
+        exit;
+    }
+
+    $cd_arg = is_dir($conf_dir) ? " -cd \"$conf_dir\"" : "";
+    $allowed_commands = [
+        'reset_user' => "{$sudo_prefix}\"$core_bin\" -rResetUser{$cd_arg}",
+        'cancel_safeurl' => "{$sudo_prefix}\"$core_bin\" -rCancelSafeURL{$cd_arg}",
+        'unlock' => "{$sudo_prefix}\"$core_bin\" -rUnlock{$cd_arg}",
+        'disable_2fa' => "{$sudo_prefix}\"$core_bin\" -rDisable2FA{$cd_arg}",
+        'restart' => "{$sudo_prefix}sh \"$service_sh\" restart_core",
+        'start' => "{$sudo_prefix}sh \"$service_sh\" start force",
+        'stop' => "{$sudo_prefix}sh \"$service_sh\" stop_core"
+    ];
 
     $exec_cmd = $allowed_commands[$cmd_key];
     $res = run_shell($exec_cmd);

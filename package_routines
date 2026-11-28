@@ -4,7 +4,17 @@
 ######################################################################
 
 PKG_MAIN_REMOVE="{
-	# 彻底清理可能残留的进程（兼容普通版与万吉版）
+	# 彻底清理可能残留的控制守护进程与核心进程（兼容普通版与万吉版）
+	for proc_dir in /proc/[0-9]*; do
+		[ ! -d \"\$proc_dir\" ] && continue
+		p=\"\${proc_dir##*/}\"
+		cmdline=\$(tr '\0' ' ' < \"\$proc_dir/cmdline\" 2>/dev/null)
+		case \"\$cmdline\" in
+			*\"lucky.sh _ctl_daemon\"*)
+				kill -9 \"\$p\" 2>/dev/null || true
+				;;
+		esac
+	done
 	killall -9 lucky lucky_wanji 2>/dev/null || true
 
 	# 清理系统级 CLI 软链接
